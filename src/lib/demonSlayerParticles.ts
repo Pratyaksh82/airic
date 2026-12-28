@@ -227,39 +227,48 @@ export class DemonSlayerParticleEngine {
       ctx.globalAlpha = p.opacity;
 
       if (this.mode === 'wisteria') {
-        // 3D Petal or glowing mote
         const scaleY = Math.cos(p.flipAngle);
         ctx.scale(1.0, scaleY);
 
         if (p.aspect > 1.2) {
-          // Petal oval with soft tip
-          ctx.shadowColor = p.glowColor;
-          ctx.shadowBlur = 8;
+          ctx.fillStyle = p.glowColor;
+          ctx.globalAlpha = p.opacity * 0.25;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, p.size * 0.9, p.size * p.aspect * 0.85, 0, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.globalAlpha = p.opacity;
           ctx.fillStyle = p.color;
           ctx.beginPath();
           ctx.ellipse(0, 0, p.size * 0.55, p.size * p.aspect * 0.55, 0, 0, Math.PI * 2);
           ctx.fill();
         } else {
-          // Circular glowing spirit mote
-          ctx.shadowColor = p.glowColor;
-          ctx.shadowBlur = 12;
+          ctx.fillStyle = p.glowColor;
+          ctx.globalAlpha = p.opacity * 0.28;
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 1.15, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.globalAlpha = p.opacity;
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
           ctx.arc(0, 0, p.size * 0.5, 0, Math.PI * 2);
           ctx.fill();
         }
       } else if (this.mode === 'solar') {
-        // Glowing solar spark / ember
-        ctx.shadowColor = p.glowColor;
-        ctx.shadowBlur = 14;
+        ctx.fillStyle = p.glowColor;
+        ctx.globalAlpha = p.opacity * 0.28;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * 1.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = p.opacity;
         ctx.fillStyle = p.color;
         if (p.aspect > 1.8) {
-          // Streaking spark
           ctx.beginPath();
           ctx.ellipse(0, 0, p.size * 0.4, p.size * p.aspect * 0.6, 0, 0, Math.PI * 2);
           ctx.fill();
         } else {
-          // Diamond ember
           ctx.beginPath();
           ctx.moveTo(0, -p.size);
           ctx.lineTo(p.size * 0.6, 0);
@@ -269,7 +278,6 @@ export class DemonSlayerParticleEngine {
           ctx.fill();
         }
       } else if (this.mode === 'rainy') {
-        // Falling rain streak
         ctx.strokeStyle = p.color;
         ctx.lineWidth = p.size;
         ctx.beginPath();
@@ -277,9 +285,13 @@ export class DemonSlayerParticleEngine {
         ctx.lineTo(-p.vx * 2, p.vy * 1.5);
         ctx.stroke();
       } else {
-        // Ambient dust mote
-        ctx.shadowColor = p.glowColor;
-        ctx.shadowBlur = 10;
+        ctx.fillStyle = p.glowColor;
+        ctx.globalAlpha = p.opacity * 0.24;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.size * 1.9, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = p.opacity;
         ctx.fillStyle = p.color;
         ctx.beginPath();
         ctx.arc(0, 0, p.size, 0, Math.PI * 2);

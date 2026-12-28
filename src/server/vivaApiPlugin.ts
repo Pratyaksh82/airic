@@ -5,6 +5,7 @@
 
 import type { Plugin } from 'vite';
 import { processNextTurn, processIngest, processTts } from './vivaCoreHandler.mjs';
+import { handleProctorRoute } from './proctorHttpRouter.mjs';
 
 function attachJsonRoute(
   server: any,
@@ -44,6 +45,16 @@ export function vivaApiDevPlugin(): Plugin {
   return {
     name: 'viva-api-dev-plugin',
     configureServer(server) {
+      server.middlewares.use(async (req: any, res: any, next: any) => {
+        try {
+          const handled = await handleProctorRoute(req, res);
+          if (!handled) next();
+        } catch (err: any) {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ error: err?.message || 'Proctor API error' }));
+        }
+      });
       attachJsonRoute(server, '/api/viva/next-turn', (body) => processNextTurn(body));
       attachJsonRoute(server, '/api/viva/ingest', (body) => processIngest(body));
       attachJsonRoute(server, '/api/tts', (body) => processTts(body));

@@ -23,6 +23,7 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
   '.wasm': 'application/wasm',
   '.task': 'application/octet-stream',
+  '.tflite': 'application/octet-stream',
   '.mp3': 'audio/mpeg'
 };
 
@@ -30,9 +31,17 @@ async function start() {
   const coreModule = await import(
     pathToFileURL(path.resolve(__dirname, 'src/server/vivaCoreHandler.mjs')).href
   );
+  const proctorRouter = await import(
+    pathToFileURL(path.resolve(__dirname, 'src/server/proctorHttpRouter.mjs')).href
+  );
 
   const server = http.createServer(async (req, res) => {
     const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+
+    if (reqPath.startsWith('/api/proctor')) {
+      const handled = await proctorRouter.handleProctorRoute(req, res);
+      if (handled) return;
+    }
 
     if (reqPath === '/api/viva/next-turn' || reqPath === '/api/viva/ingest' || reqPath === '/api/tts') {
       if (req.method !== 'POST') {

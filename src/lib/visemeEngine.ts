@@ -214,48 +214,54 @@ export class VisemeEngine {
   public synthesizePhoneme(char: string): VisemeState {
     const c = char.toLowerCase();
     let viseme: OculusViseme = 'sil';
-    let mouthOpen = 0;
-    let mouthWidth = 0;
-    let mouthPucker = 0;
+    let targetOpen = 0;
+    let targetWidth = 0;
+    let targetPucker = 0;
 
-    if (['a', 'á', 'à', 'ah'].includes(c)) {
+    if (c === ' ' || c === ',' || c === '.' || c === '!' || c === '?' || c === 'sil') {
+      viseme = 'sil';
+      targetOpen = 0.04;
+      targetWidth = 0;
+    } else if (['a', 'á', 'à', 'ah'].includes(c)) {
       viseme = 'aa';
-      mouthOpen = 0.85;
-      mouthWidth = 0.2;
+      targetOpen = 0.85;
+      targetWidth = 0.2;
     } else if (['o', 'ó', 'ow', 'oh'].includes(c)) {
       viseme = 'oh';
-      mouthOpen = 0.65;
-      mouthPucker = 0.8;
-      mouthWidth = -0.5;
+      targetOpen = 0.65;
+      targetPucker = 0.8;
+      targetWidth = -0.5;
     } else if (['e', 'i', 'ee'].includes(c)) {
       viseme = 'ee';
-      mouthOpen = 0.35;
-      mouthWidth = 0.8;
+      targetOpen = 0.38;
+      targetWidth = 0.8;
     } else if (['u', 'oo'].includes(c)) {
       viseme = 'ou';
-      mouthOpen = 0.3;
-      mouthPucker = 0.9;
-      mouthWidth = -0.7;
+      targetOpen = 0.32;
+      targetPucker = 0.9;
+      targetWidth = -0.7;
     } else if (['m', 'b', 'p'].includes(c)) {
       viseme = 'pp';
-      mouthOpen = 0.02;
-      mouthWidth = 0;
+      targetOpen = 0.03;
+      targetWidth = 0;
     } else if (['f', 'v'].includes(c)) {
       viseme = 'ff';
-      mouthOpen = 0.2;
-      mouthWidth = 0.3;
+      targetOpen = 0.22;
+      targetWidth = 0.3;
     } else {
       viseme = 'ih';
-      mouthOpen = 0.4;
-      mouthWidth = 0.1;
+      targetOpen = 0.42;
+      targetWidth = 0.12;
     }
 
+    // Smooth blend to avoid jerky frame-to-frame lip jumps
+    const k = 0.62;
     this.state = {
       currentViseme: viseme,
-      mouthOpen,
-      mouthWidth,
-      mouthPucker,
-      audioEnergy: mouthOpen * 0.7
+      mouthOpen: this.state.mouthOpen + (targetOpen - this.state.mouthOpen) * k,
+      mouthWidth: this.state.mouthWidth + (targetWidth - this.state.mouthWidth) * k,
+      mouthPucker: this.state.mouthPucker + (targetPucker - this.state.mouthPucker) * k,
+      audioEnergy: targetOpen * 0.7
     };
     return this.state;
   }

@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
+  ClipboardCheck,
   Code2,
   Eye,
   EyeOff,
   History,
   Languages,
+  LayoutDashboard,
   Mic,
   MicOff,
   RotateCcw,
@@ -20,6 +24,11 @@ import { ProjectSetupModal } from './components/ProjectSetupModal';
 import { ObserverHud } from './components/ObserverHud';
 import { VivaSummaryModal } from './components/VivaSummaryModal';
 import { SessionHistoryModal } from './components/SessionHistoryModal';
+import { ProctorJoinModal } from './components/ProctorJoinModal';
+import { ExamRunner } from './components/ExamRunner';
+import { ConductorDashboard } from './components/ConductorDashboard';
+import { ExamConfig, ParticipantAttempt } from './types/proctor';
+import { ProctorWatchdog, captureForensicScreenshot } from './engines/proctorMonitor';
 import {
   OcularKinematicsTracker,
   OcularTelemetry,
@@ -35,7 +44,8 @@ import { AcousticVivaTracker } from './engines/acousticVivaTracker';
 import {
   ConceptNode,
   ProjectArtifact,
-  SAMPLE_PROJECTS
+  SAMPLE_PROJECTS,
+  buildLocalConceptGraph
 } from './engines/conceptGraph';
 import {
   StateTransitionEvent,
@@ -97,12 +107,27 @@ const INITIAL_FRICTION: CognitiveFrictionSnapshot = {
 
 export const App: React.FC = () => {
   // Modals & layout
+  const [portalView, setPortalView] = useState<'viva' | 'exam' | 'conductor'>('viva');
+  const [joinModalOpen, setJoinModalOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return Boolean(new URLSearchParams(window.location.search).get('exam'));
+  });
+  const [initialExamCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    return (new URLSearchParams(window.location.search).get('exam') || '').toUpperCase();
+  });
+  const [activeExam, setActiveExam] = useState<ExamConfig | null>(null);
+  const [activeAttempt, setActiveAttempt] = useState<ParticipantAttempt | null>(null);
+  const [examDemoMode, setExamDemoMode] = useState(false);
+  const [examPreviewMode, setExamPreviewMode] = useState(false);
+
   const [consentGiven, setConsentGiven] = useState(false);
   const [candidateName, setCandidateName] = useState('Candidate 01');
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [summarySession, setSummarySession] = useState<SavedVivaSession | null>(null);
   const [showObserverHud, setShowObserverHud] = useState(true);
+  const [showCodeDrawer, setShowCodeDrawer] = useState(false);
 
   // Preferences
   const [languageMode, setLanguageMode] = useState<'english' | 'hinglish'>('english');
@@ -124,6 +149,7 @@ export const App: React.FC = () => {
   const ocularTrackerRef = useRef(new OcularKinematicsTracker());
   const frictionEngineRef = useRef(new CognitiveFrictionEngine());
   const acousticTrackerRef = useRef(new AcousticVivaTracker());
+  const vivaProctorWatchdogRef = useRef(new ProctorWatchdog());
   const speechServiceRef = useRef<SpeechService | null>(null);
   const webcamVideoRef = useRef<HTMLVideoElement | null>(null);
   const latestFaceMetricsRef = useRef<FaceTrackingMetrics | null>(null);
@@ -389,7 +415,7 @@ export const App: React.FC = () => {
 
   // Real-time 30 Hz Closed-Loop Sensor Tick (throttled ~10 Hz UI state commit)
   useEffect(() => {
-    if (!consentGiven) return;
+    if (!consentGiven || portalView !== 'viva') return;
 
     let tickCount = 0;
     const intervalId = window.setInterval(() => {
@@ -438,6 +464,60 @@ export const App: React.FC = () => {
 
       const frictionSnap = frictionEngineRef.current.evaluate(ocularOut, acousticSnap);
 
+      // If this Viva is linked to a Proctored Exam attempt, also monitor multi-face/devices/external-voice
+      if (activeAttempt && activeExam && (webcamActive || simulation !== 'none')) {
+        const proctorSignal = vivaProctorWatchdogRef.current.evaluate({
+          nowMs: now,
+          allowCandidateSpeech: true,
+          face: latestFaceMetricsRef.current,
+          ocular: ocularOut,
+          friction: frictionSnap,
+          audio: acousticTrackerRef.current.getAudioTelemetry()
+        });
+        if (proctorSignal) {
+          const screenshotDataUrl = captureForensicScreenshot(webcamVideoRef.current, {
+            participantId: activeAttempt.participantId,
+            examCode: activeExam.code,
+            reason: proctorSignal.reason
+          });
+          fetch('/api/proctor/flags', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              attemptId: activeAttempt.id,
+              examId: activeExam.id,
+              participantId: activeAttempt.participantId,
+              participantName: activeAttempt.participantName,
+              type: proctorSignal.type,
+              severity: proctorSignal.severity,
+              reason: proctorSignal.reason,
+              screenshotDataUrl,
+              faceCount: proctorSignal.faceCount,
+              detectedObjects: proctorSignal.detectedObjects,
+              audioPeakRms: proctorSignal.audioPeakRms,
+              detectedF0: proctorSignal.detectedF0
+            })
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (
+                data?.flag?.id &&
+                (proctorSignal.type === 'external_voice' || proctorSignal.type === 'speech_during_mcq')
+              ) {
+                acousticTrackerRef.current.captureAudioSnippet(3500).then((audioDataUrl) => {
+                  if (!audioDataUrl) return;
+                  fetch(`/api/proctor/flags/${encodeURIComponent(data.flag.id)}/audio`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ audioDataUrl })
+                  }).catch(() => {});
+                });
+              }
+            })
+            .catch(() => {});
+        }
+      }
+
       // Proactive Watchdog: interrupt live if Reading Anomaly >= 72 persists > 2.5s
       if (
         proactiveMode &&
@@ -480,13 +560,17 @@ export const App: React.FC = () => {
 
     return () => window.clearInterval(intervalId);
   }, [
+    activeAttempt,
+    activeExam,
     consentGiven,
     isGenerating,
     isSpeaking,
+    portalView,
     proactiveMode,
     simulation,
     triggerProactiveInterrupt,
-    vivaState
+    vivaState,
+    webcamActive
   ]);
 
   const handleSubmitAnswer = async (overrideText?: string) => {
@@ -622,6 +706,19 @@ export const App: React.FC = () => {
       const updatedHistory = saveVivaSession(completed);
       setSavedSessions(updatedHistory);
       setSummarySession(completed);
+
+      if (activeAttempt) {
+        fetch(`/api/proctor/attempts/${encodeURIComponent(activeAttempt.id)}/progress`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            submit: true,
+            vivaMastery: completed.overallMastery,
+            authenticityVerdict: completed.authenticityVerdict,
+            latestStatusText: `Viva Completed (${completed.overallMastery}% · ${completed.authenticityVerdict})`
+          })
+        }).catch(() => {});
+      }
     }
   };
 
@@ -698,13 +795,62 @@ export const App: React.FC = () => {
   };
 
   const codeLines = activeNode.codeSnippet.split('\n');
+  const candidateInitials = candidateName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() || '')
+    .join('') || 'C';
 
   return (
     <div className="app-shell">
-      {!consentGiven && (
+      <div className="ambient-canvas" aria-hidden="true">
+        <div className="ambient-orb ambient-orb-1" />
+        <div className="ambient-orb ambient-orb-2" />
+        <div className="ambient-grid" />
+      </div>
+
+      {joinModalOpen && (
+        <ProctorJoinModal
+          initialCode={initialExamCode}
+          acousticTracker={acousticTrackerRef.current}
+          onClose={() => setJoinModalOpen(false)}
+          onJoined={async ({ exam, attempt, webcamActive: camOk, demoMode }) => {
+            setJoinModalOpen(false);
+            setActiveExam(exam);
+            setActiveAttempt(attempt);
+            setCandidateName(attempt.participantName);
+            setExamDemoMode(demoMode);
+            setExamPreviewMode(false);
+            setWebcamActive(camOk);
+
+            if (exam.mode === 'viva') {
+              const linkedProj = buildLocalConceptGraph(
+                exam.projectTitle || exam.title,
+                exam.projectNotes || exam.title
+              );
+              setConsentGiven(true);
+              setPortalView('viva');
+              handleResetViva(linkedProj);
+              if (camOk && webcamVideoRef.current) {
+                await globalFaceTracker.startWebcam(webcamVideoRef.current, (m) => {
+                  latestFaceMetricsRef.current = m;
+                  setWebcamMetrics(m);
+                });
+              }
+            } else {
+              setPortalView('exam');
+            }
+          }}
+        />
+      )}
+
+      {portalView === 'viva' && !consentGiven && !joinModalOpen && (
         <ConsentModal
           onAccept={handleConsentAccept}
           onStartDemoOnly={handleConsentDemoOnly}
+          onJoinExam={() => setJoinModalOpen(true)}
+          onOpenConductor={() => setPortalView('conductor')}
         />
       )}
 
@@ -737,110 +883,264 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Top Navigation */}
-      <header className="topbar">
-        <div className="brand-group">
-          <div className="brand-mark">CV</div>
-          <div>
-            <div className="brand-title">Chetana VivaGuard</div>
-            <div className="brand-sub">AIRIC Closed-Loop Project Defense &amp; Cognitive Authentication</div>
-          </div>
-        </div>
-
-        <div className="toolbar-actions">
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={() => setProjectModalOpen(true)}
-          >
-            <Code2 size={15} />
-            <span>{project.title}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tool-btn ${proactiveMode ? 'active' : ''}`}
-            onClick={() => setProactiveMode((v) => !v)}
-            title="Auto-interrupt live when reading sweeps persist"
-          >
-            <ShieldAlert size={15} />
-            <span>{proactiveMode ? 'Auto-Interrupt ON' : 'Auto-Interrupt OFF'}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`tool-btn ${languageMode === 'hinglish' ? 'active' : ''}`}
-            onClick={() =>
-              setLanguageMode((m) => (m === 'english' ? 'hinglish' : 'english'))
-            }
-            title="Switch Chetana speech & questions between English and Hinglish"
-          >
-            <Languages size={15} />
-            <span>{languageMode === 'hinglish' ? 'Hinglish' : 'English'}</span>
-          </button>
-
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={() => {
-              setIsAudioMuted((m) => {
-                const next = !m;
-                if (next) {
-                  speechServiceRef.current?.stopSpeaking();
-                  setIsSpeaking(false);
-                }
-                return next;
+      {portalView === 'exam' && activeExam && activeAttempt ? (
+        <ExamRunner
+          exam={activeExam}
+          initialAttempt={activeAttempt}
+          webcamActive={webcamActive}
+          demoMode={examDemoMode}
+          previewMode={examPreviewMode}
+          acousticTracker={acousticTrackerRef.current}
+          onExitExam={() => {
+            globalFaceTracker.stopWebcam();
+            acousticTrackerRef.current.stop();
+            setWebcamActive(false);
+            setPortalView(examPreviewMode ? 'conductor' : 'viva');
+            setExamPreviewMode(false);
+            setActiveExam(null);
+            setActiveAttempt(null);
+          }}
+          onProceedToHybridViva={async (updatedAttempt, mcqResult) => {
+            setActiveAttempt(updatedAttempt);
+            const focusTopics =
+              mcqResult.weakTopics.length > 0
+                ? mcqResult.weakTopics.join(', ')
+                : activeExam.title;
+            const hybridProj = buildLocalConceptGraph(
+              `${activeExam.title} (Oral Defense)`,
+              `${activeExam.projectNotes || ''}\nFocus topics from MCQ (${mcqResult.score}/${mcqResult.total}): ${focusTopics}`
+            );
+            setConsentGiven(true);
+            setPortalView('viva');
+            handleResetViva(hybridProj);
+            if (!examDemoMode && webcamVideoRef.current) {
+              const ok = await globalFaceTracker.startWebcam(webcamVideoRef.current, (m) => {
+                latestFaceMetricsRef.current = m;
+                setWebcamMetrics(m);
               });
-            }}
-            title={isAudioMuted ? 'Unmute Chetana Voice' : 'Mute Chetana Voice'}
-          >
-            {isAudioMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-            <span>{isAudioMuted ? 'Muted' : 'Voice ON'}</span>
-          </button>
+              setWebcamActive(ok);
+            }
+          }}
+        />
+      ) : (
+        <>
+          {/* Top Navigation */}
+          <header className="topbar">
+            <div className="brand-group">
+              <div className="brand-mark">CV</div>
+              <div className="brand-copy">
+                <div className="brand-title">Chetana VivaGuard</div>
+                <div className="brand-sub">AI Exam &amp; Viva Proctoring</div>
+              </div>
 
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={() => setHistoryModalOpen(true)}
-            title="View past saved viva audits"
-          >
-            <History size={15} />
-            <span>History ({savedSessions.length})</span>
-          </button>
+              <div className="portal-switcher" role="navigation" aria-label="Portal Mode">
+                <button
+                  type="button"
+                  className={`seg-btn ${portalView === 'viva' ? 'active' : ''}`}
+                  onClick={() => setPortalView('viva')}
+                >
+                  <Sparkles size={13} />
+                  <span>AI Viva</span>
+                </button>
+                <button
+                  type="button"
+                  className="seg-btn"
+                  onClick={() => setJoinModalOpen(true)}
+                >
+                  <ClipboardCheck size={13} />
+                  <span>Take Exam</span>
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${portalView === 'conductor' ? 'active' : ''}`}
+                  onClick={() => setPortalView('conductor')}
+                >
+                  <LayoutDashboard size={13} />
+                  <span>Conductor</span>
+                </button>
+              </div>
 
-          <button
-            type="button"
-            className={`tool-btn ${showObserverHud ? 'active' : ''}`}
-            onClick={() => setShowObserverHud((v) => !v)}
-          >
-            {showObserverHud ? <Eye size={15} /> : <EyeOff size={15} />}
-            <span>Observer HUD</span>
-          </button>
+              {portalView === 'viva' && (
+                <button
+                  type="button"
+                  className="project-pill-btn"
+                  onClick={() => setProjectModalOpen(true)}
+                  title="Switch sample project or upload source code"
+                >
+                  <Code2 size={14} />
+                  <span>{project.title}</span>
+                  <ChevronDown size={13} className="pill-caret" />
+                </button>
+              )}
+            </div>
 
-          <button
-            type="button"
-            className="tool-btn"
-            onClick={() => handleResetViva()}
-            title="Restart Viva Session"
-          >
-            <RotateCcw size={15} />
-            <span>Restart</span>
-          </button>
-        </div>
-      </header>
+            {portalView === 'viva' && (
+              <div className="toolbar-actions">
+                <div className="toolbar-segmented" role="group" aria-label="Session Controls">
+                  <button
+                    type="button"
+                    className={`seg-btn ${proactiveMode ? 'active' : ''}`}
+                    onClick={() => setProactiveMode((v) => !v)}
+                    title="Auto-interrupt live when reading sweeps persist"
+                  >
+                    <ShieldAlert size={14} />
+                    <span>{proactiveMode ? 'Auto-Interrupt' : 'Manual'}</span>
+                  </button>
 
-      {/* Main Split Workspace */}
+                  <button
+                    type="button"
+                    className={`seg-btn ${languageMode === 'hinglish' ? 'active' : ''}`}
+                    onClick={() =>
+                      setLanguageMode((m) => (m === 'english' ? 'hinglish' : 'english'))
+                    }
+                    title="Switch Chetana speech & questions between English and Hinglish"
+                  >
+                    <Languages size={14} />
+                    <span>{languageMode === 'hinglish' ? 'Hinglish' : 'English'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`seg-btn ${!isAudioMuted ? 'active' : ''}`}
+                    onClick={() => {
+                      setIsAudioMuted((m) => {
+                        const next = !m;
+                        if (next) {
+                          speechServiceRef.current?.stopSpeaking();
+                          setIsSpeaking(false);
+                        }
+                        return next;
+                      });
+                    }}
+                    title={isAudioMuted ? 'Unmute Chetana Voice' : 'Mute Chetana Voice'}
+                  >
+                    {isAudioMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                    <span>{isAudioMuted ? 'Muted' : 'Voice'}</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="tool-btn"
+                  onClick={() => setHistoryModalOpen(true)}
+                  title="View past saved viva audits"
+                >
+                  <History size={14} />
+                  <span>History ({savedSessions.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`tool-btn ${showObserverHud ? 'active' : ''}`}
+                  onClick={() => setShowObserverHud((v) => !v)}
+                >
+                  {showObserverHud ? <Eye size={14} /> : <EyeOff size={14} />}
+                  <span>Observer</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="tool-btn icon-only"
+                  onClick={() => handleResetViva()}
+                  title="Restart Viva Session"
+                  aria-label="Restart Viva Session"
+                >
+                  <RotateCcw size={14} />
+                </button>
+              </div>
+            )}
+          </header>
+
+          {portalView === 'conductor' ? (
+            <ConductorDashboard
+              onPreviewExam={(draftExam) => {
+                const count =
+                  draftExam.drawMode === 'random_draw' && (draftExam.drawCount || 0) > 0
+                    ? Math.min(draftExam.questions.length, draftExam.drawCount!)
+                    : draftExam.questions.length;
+                const order = Array.from({ length: count }, (_, i) => i);
+                const optOrders = draftExam.questions.map((q) =>
+                  q.options.map((_, i) => i)
+                );
+                const nowMs = Date.now();
+                const totalDurMs =
+                  draftExam.timerMode === 'per_question'
+                    ? draftExam.perQuestionSec * Math.max(1, count) * 1000
+                    : draftExam.durationSec * 1000;
+                setActiveExam(draftExam);
+                setActiveAttempt({
+                  id: `preview-att-${nowMs}`,
+                  examId: draftExam.id,
+                  examCode: draftExam.code,
+                  participantId: 'PREVIEW-01',
+                  participantName: 'Conductor Preview',
+                  mode: draftExam.mode,
+                  startedAtMs: nowMs,
+                  expiresAtMs: nowMs + totalDurMs,
+                  status: 'in_progress',
+                  currentQuestionIndex: 0,
+                  totalQuestions: count,
+                  answeredCount: 0,
+                  flagCount: 0,
+                  maxFlags: draftExam.maxFlags,
+                  flagLimitReached: false,
+                  latestStatusText: 'Preview Mode',
+                  lastHeartbeatAtIso: new Date(nowMs).toISOString(),
+                  questionOrder: order,
+                  optionOrders: optOrders,
+                  flags: []
+                });
+                setExamDemoMode(true);
+                setExamPreviewMode(true);
+                setWebcamActive(false);
+                setPortalView('exam');
+              }}
+            />
+          ) : (
+            /* Main Split Workspace */
       <main className={`workspace ${showObserverHud ? 'with-hud' : 'solo'}`}>
         <section className="student-stage-col">
+          {/* Interactive Concept Stepper */}
+          <div className="concept-stepper" aria-label="Concept Defense Progress">
+            {project.nodes.map((node, idx) => {
+              const isCurrent = idx === activeNodeIndex;
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  className={`step-pill ${isCurrent ? 'current' : ''} ${node.status}`}
+                  onClick={() => setShowCodeDrawer((prev) => (isCurrent ? !prev : true))}
+                  title={`${node.title} — Tradeoff: ${node.keyTradeoff}`}
+                >
+                  <span className="step-num">{idx + 1}</span>
+                  <span className="step-title">{node.title}</span>
+                  {node.masteryScore > 0 && (
+                    <span className="step-score">{node.masteryScore}%</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
           {/* Chetana 2D Examiner Viewport */}
-          <div className="avatar-viewport">
+          <div className={`avatar-viewport ${vivaState === 'COUNTERFACTUAL_CHALLENGE' ? 'alert-ring' : ''}`}>
             <div className="stage-overlay-pill">
               <span className={`state-dot ${vivaState === 'COUNTERFACTUAL_CHALLENGE' ? 'danger' : 'ok'}`} />
-              <span>Chetana Viva Examiner · State: {vivaState}</span>
+              <span>Chetana</span>
+              <span className="pill-divider">·</span>
+              <span className="pill-state">{vivaState.replace(/_/g, ' ')}</span>
+              {isSpeaking && (
+                <span className="eq-bars" aria-label="Speaking">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              )}
             </div>
             <ChetanaMasterAnimeStage
               gesture={directive.gesture}
               emotion={directive.emotion}
+              triggerAction={directive.triggerAction}
               isSpeaking={isSpeaking}
               enableGazeTracking={true}
               motionIntensity={1.1}
@@ -854,22 +1154,38 @@ export const App: React.FC = () => {
             />
           </div>
 
-          {/* Active Line-Numbered Code Snippet Under Defense */}
-          <div className="code-defense-card">
+          {/* Collapsible Code Snippet Card */}
+          <div className={`code-defense-card ${showCodeDrawer ? 'expanded' : ''}`}>
             <div className="code-header">
-              <span>
-                Active Defense Concept ({activeNodeIndex + 1}/{project.nodes.length}):{' '}
+              <div className="code-title-group">
+                <span className="concept-kicker">
+                  Concept {activeNodeIndex + 1}/{project.nodes.length}
+                </span>
                 <strong>{activeNode.title}</strong>
-              </span>
-              <span className="tradeoff-tag">Tradeoff: {activeNode.keyTradeoff}</span>
+                <span className="tradeoff-tag">{activeNode.keyTradeoff}</span>
+              </div>
+              <button
+                type="button"
+                className="code-toggle-btn"
+                aria-expanded={showCodeDrawer}
+                onClick={() => setShowCodeDrawer((v) => !v)}
+              >
+                <Code2 size={13} />
+                <span>{showCodeDrawer ? 'Hide Code' : `Inspect Code (${codeLines.length} lines)`}</span>
+                {showCodeDrawer ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
             </div>
-            <div className="code-block numbered">
-              {codeLines.map((line, i) => (
-                <div key={i} className="code-line">
-                  <span className="line-num">{String(i + 1).padStart(2, '0')}</span>
-                  <span className="line-text">{line || ' '}</span>
+            <div className={`code-drawer-collapse ${showCodeDrawer ? 'open' : ''}`}>
+              <div className="code-drawer-inner">
+                <div className="code-block numbered">
+                  {codeLines.map((line, i) => (
+                    <div key={i} className="code-line">
+                      <span className="line-num">{String(i + 1).padStart(2, '0')}</span>
+                      <span className="line-text">{line || ' '}</span>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              </div>
             </div>
           </div>
 
@@ -877,19 +1193,39 @@ export const App: React.FC = () => {
           <div className="dialogue-feed">
             {dialogue.map((turn) => (
               <div key={turn.id} className={`bubble-row ${turn.speaker}`}>
+                {turn.speaker === 'chetana' && (
+                  <div className="chat-avatar chetana" aria-hidden="true">C</div>
+                )}
                 <div className={`bubble ${turn.speaker}`}>
                   <div className="bubble-meta">
-                    <span>{turn.speaker === 'chetana' ? 'Chetana (AI Examiner)' : candidateName}</span>
-                    {turn.vivaState && <span className="state-chip">{turn.vivaState}</span>}
-                    <span>{turn.timestamp}</span>
+                    <span className="speaker-name">
+                      {turn.speaker === 'chetana' ? 'Chetana · Examiner' : candidateName}
+                    </span>
+                    {turn.vivaState && (
+                      <span className="state-chip">{turn.vivaState.replace(/_/g, ' ')}</span>
+                    )}
+                    <span className="turn-time">{turn.timestamp}</span>
                   </div>
                   <p>{turn.text}</p>
                   {turn.feedbackNote && (
-                    <div className="feedback-note">Evaluator note: {turn.feedbackNote}</div>
+                    <div className="feedback-note">Note: {turn.feedbackNote}</div>
                   )}
                 </div>
+                {turn.speaker === 'candidate' && (
+                  <div className="chat-avatar candidate" aria-hidden="true">{candidateInitials}</div>
+                )}
               </div>
             ))}
+            {isGenerating && (
+              <div className="bubble-row chetana">
+                <div className="chat-avatar chetana" aria-hidden="true">C</div>
+                <div className="bubble chetana typing-bubble">
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                  <span className="typing-dot" />
+                </div>
+              </div>
+            )}
             <div ref={chatEndRef} />
           </div>
 
@@ -897,7 +1233,7 @@ export const App: React.FC = () => {
           <div className="composer-wrap">
             <div className="quick-test-row">
               <span className="quick-label">
-                <Sparkles size={12} /> Quick Demo Reply:
+                <Sparkles size={12} /> Quick Reply:
               </span>
               <button
                 type="button"
@@ -944,7 +1280,7 @@ export const App: React.FC = () => {
                 placeholder={
                   vivaState === 'SESSION_COMPLETE'
                     ? 'Viva complete — view scorecard or download PDF Audit Report'
-                    : 'Explain your code reasoning or click mic to speak...'
+                    : 'Explain your code reasoning or click the mic to speak...'
                 }
                 value={answerInput}
                 onChange={(e) => setAnswerInput(e.target.value)}
@@ -955,8 +1291,8 @@ export const App: React.FC = () => {
                 className="send-btn"
                 disabled={isGenerating || !answerInput.trim() || vivaState === 'SESSION_COMPLETE'}
               >
-                <Send size={16} />
-                <span>{isGenerating ? 'Thinking...' : 'Respond'}</span>
+                <Send size={15} />
+                <span>{isGenerating ? 'Evaluating...' : 'Respond'}</span>
               </button>
             </form>
           </div>
@@ -984,6 +1320,9 @@ export const App: React.FC = () => {
           />
         )}
       </main>
+          )}
+        </>
+      )}
     </div>
   );
 };

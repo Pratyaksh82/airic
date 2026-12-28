@@ -9,7 +9,7 @@
  *  - ARKit Gaze & Blink Blendshapes
  */
 
-import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import { FaceLandmarker, FilesetResolver, ObjectDetector } from '@mediapipe/tasks-vision';
 import { RawOcularSample } from '../engines/ocularKinematics';
 
 export interface FaceTrackingMetrics {
@@ -21,6 +21,10 @@ export interface FaceTrackingMetrics {
   jawOpen: number;
   mouthSmile: number;
   isFaceDetected: boolean;
+  faceCount?: number;
+  personCount?: number;
+  detectedObjects?: string[];
+  cameraObstructed?: boolean;
   rawOcular?: RawOcularSample;
 }
 
@@ -35,7 +39,14 @@ export class MediaPipeFaceTracker {
   private animFrameId: number | null = null;
   private onMetricsUpdate: TrackingCallback | null = null;
   private faceLandmarker: FaceLandmarker | null = null;
+  private objectDetector: ObjectDetector | null = null;
   private isLoaded = false;
+  private lastObjectCheckMs = 0;
+  private lastLumaCheckMs = 0;
+  private latestDetectedObjects: string[] = [];
+  private latestPersonCount = 0;
+  private latestCameraObstructed = false;
+  private lumaCanvas: HTMLCanvasElement | null = null;
 
   public currentMetrics: FaceTrackingMetrics = {
     yawDeg: 0,
@@ -45,7 +56,11 @@ export class MediaPipeFaceTracker {
     rightEyeBlink: 0,
     jawOpen: 0,
     mouthSmile: 0,
-    isFaceDetected: false
+    isFaceDetected: false,
+    faceCount: 0,
+    personCount: 0,
+    detectedObjects: [],
+    cameraObstructed: false
   };
 
   public async loadMediaPipe(): Promise<boolean> {
@@ -60,8 +75,23 @@ export class MediaPipeFaceTracker {
         outputFaceBlendshapes: true,
         outputFacialTransformationMatrixes: true,
         runningMode: 'VIDEO',
-        numFaces: 1
+        numFaces: 3
       });
+
+      try {
+        this.objectDetector = await ObjectDetector.createFromOptions(filesetResolver, {
+          baseOptions: {
+            modelAssetPath: '/models/efficientdet_lite0.tflite',
+            delegate: 'CPU'
+          },
+          runningMode: 'VIDEO',
+          scoreThreshold: 0.42,
+          maxResults: 6
+        });
+      } catch (objErr) {
+        console.warn('ObjectDetector optional load skipped:', objErr);
+      }
+
       this.isLoaded = true;
       return true;
     } catch (e) {
@@ -77,11 +107,22 @@ export class MediaPipeFaceTracker {
     this.videoElement = videoEl;
     this.onMetricsUpdate = callback;
 
+    if (this.animFrameId !== null) {
+      cancelAnimationFrame(this.animFrameId);
+      this.animFrameId = null;
+    }
+
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
-        audio: false
-      });
+      const hasLiveStream =
+        this.stream &&
+        this.stream.getVideoTracks().some((track) => track.readyState === 'live');
+
+      if (!hasLiveStream) {
+        this.stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
+          audio: false
+        });
+      }
 
       this.videoElement.srcObject = this.stream;
       await this.videoElement.play();
@@ -185,6 +226,30 @@ export class MediaPipeFaceTracker {
     };
   }
 
+  private checkCameraObstruction(video: HTMLVideoElement): boolean {
+    if (typeof document === 'undefined' || video.videoWidth === 0) return false;
+    if (!this.lumaCanvas) {
+      this.lumaCanvas = document.createElement('canvas');
+      this.lumaCanvas.width = 32;
+      this.lumaCanvas.height = 24;
+    }
+    const ctx = this.lumaCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return false;
+    ctx.drawImage(video, 0, 0, 32, 24);
+    const data = ctx.getImageData(0, 0, 32, 24).data;
+    let sum = 0;
+    let sumSq = 0;
+    const pixels = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      sum += luma;
+      sumSq += luma * luma;
+    }
+    const mean = sum / pixels;
+    const variance = sumSq / pixels - mean * mean;
+    return mean < 12 || variance < 12;
+  }
+
   private startTrackingLoop(): void {
     let lastVideoTime = -1;
 
@@ -197,8 +262,37 @@ export class MediaPipeFaceTracker {
         if (this.videoElement.currentTime !== lastVideoTime) {
           lastVideoTime = this.videoElement.currentTime;
 
+          // Periodic throttled ObjectDetector (~1.4 FPS) for devices/books/extra people
+          if (this.objectDetector && now - this.lastObjectCheckMs >= 720) {
+            this.lastObjectCheckMs = now;
+            try {
+              const objRes = this.objectDetector.detectForVideo(this.videoElement, now);
+              const labels: string[] = [];
+              let pCount = 0;
+              for (const det of objRes.detections || []) {
+                const cat = det.categories?.[0];
+                if (!cat) continue;
+                const label = (cat.categoryName || '').toLowerCase();
+                if (label === 'person') pCount++;
+                if (['cell phone', 'laptop', 'book', 'tv', 'remote', 'keyboard'].includes(label)) {
+                  if (!labels.includes(label)) labels.push(label);
+                }
+              }
+              this.latestDetectedObjects = labels;
+              this.latestPersonCount = pCount;
+            } catch {
+              // Ignore transient object detector error
+            }
+          }
+
+          if (now - this.lastLumaCheckMs >= 1000) {
+            this.lastLumaCheckMs = now;
+            this.latestCameraObstructed = this.checkCameraObstruction(this.videoElement);
+          }
+
           try {
             const results = this.faceLandmarker.detectForVideo(this.videoElement, now);
+            const faceCount = results?.faceLandmarks?.length ?? 0;
 
             if (results && results.faceBlendshapes && results.faceBlendshapes.length > 0) {
               const blendshapes = results.faceBlendshapes[0].categories;
@@ -268,12 +362,20 @@ export class MediaPipeFaceTracker {
                 jawOpen,
                 mouthSmile,
                 isFaceDetected: true,
+                faceCount,
+                personCount: this.latestPersonCount,
+                detectedObjects: this.latestDetectedObjects,
+                cameraObstructed: this.latestCameraObstructed,
                 rawOcular
               };
             } else {
               this.currentMetrics = {
                 ...this.currentMetrics,
                 isFaceDetected: false,
+                faceCount: 0,
+                personCount: this.latestPersonCount,
+                detectedObjects: this.latestDetectedObjects,
+                cameraObstructed: this.latestCameraObstructed,
                 rawOcular: {
                   timestampMs: now,
                   faceDetected: false,

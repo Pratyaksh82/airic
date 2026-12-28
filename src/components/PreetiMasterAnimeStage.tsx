@@ -129,6 +129,7 @@ interface AuraFlameParticle {
 interface Props {
   gesture: AvatarGesture;
   emotion: AvatarEmotion;
+  triggerAction?: TherapistGestureAction;
   isSpeaking: boolean;
   enableGazeTracking: boolean;
   motionIntensity: number;
@@ -147,6 +148,7 @@ interface Props {
 export const ChetanaMasterAnimeStage: React.FC<Props> = ({
   gesture,
   emotion,
+  triggerAction,
   isSpeaking,
   enableGazeTracking,
   motionIntensity,
@@ -256,6 +258,56 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
     if (typeof window === 'undefined') return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   });
+
+  // Live prop snapshot read by single persistent requestAnimationFrame loop (prevents loop restarts & time resets)
+  const livePropsRef = useRef({
+    motionIntensity,
+    webcamMetrics,
+    isSpeaking,
+    atmosphere,
+    atmoConfig,
+    emotion,
+    emotionTheme,
+    cameraPreset,
+    gazeMode,
+    enableDof,
+    hideOverlays,
+    isReducedMotion
+  });
+  livePropsRef.current = {
+    motionIntensity,
+    webcamMetrics,
+    isSpeaking,
+    atmosphere,
+    atmoConfig,
+    emotion,
+    emotionTheme,
+    cameraPreset,
+    gazeMode,
+    enableDof,
+    hideOverlays,
+    isReducedMotion
+  };
+
+  // Smooth mouth aperture & cross-fade state
+  const smoothMouthOpenRef = useRef(0);
+  const mouthKeyTransRef = useRef<{
+    prev: 'closed' | 'half' | 'ah' | 'oh' | 'ee';
+    curr: 'closed' | 'half' | 'ah' | 'oh' | 'ee';
+    prog: number;
+  }>({ prev: 'closed', curr: 'closed', prog: 1 });
+  const lastUiSyncRef = useRef(0);
+  const lastTriggerRef = useRef<string>('');
+
+  // Trigger expressive head gesture whenever Viva state directive action changes
+  useEffect(() => {
+    if (!triggerAction) return;
+    const sig = `${emotion}:${gesture}:${triggerAction}`;
+    if (sig !== lastTriggerRef.current) {
+      lastTriggerRef.current = sig;
+      globalTherapistKinematics.triggerGesture(triggerAction);
+    }
+  }, [triggerAction, emotion, gesture]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -464,7 +516,7 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
     globalTherapistKinematics.enableAutoNods = next;
   }, [autoNodActive]);
 
-  // Main 60 FPS Living Animation, Physics & Master Drawing Loop
+  // Main 60 FPS Living Animation, Physics & Master Drawing Loop (Single persistent mount!)
   useEffect(() => {
     let animId: number;
     const startTime = performance.now();
@@ -473,72 +525,90 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
 
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d', { alpha: false });
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) as CanvasRenderingContext2D | null;
     if (!ctx) return;
 
     const renderLoop = (now: number) => {
+      const {
+        motionIntensity: pMotionIntensity,
+        webcamMetrics: pWebcam,
+        isSpeaking: pIsSpeaking,
+        atmosphere: pAtmo,
+        emotion: pEmotion,
+        emotionTheme: pEmoTheme,
+        cameraPreset: pCamPreset,
+        gazeMode: pGazeMode,
+        enableDof: pEnableDof,
+        hideOverlays: pHideOverlays,
+        isReducedMotion: pReducedMotion
+      } = livePropsRef.current;
+
       const timeSec = (now - startTime) * 0.001;
 
       frameCount++;
       if (now - lastFpsTime >= 1000) {
-        setStageFps(frameCount);
+        if (!pHideOverlays) setStageFps(frameCount);
         frameCount = 0;
         lastFpsTime = now;
       }
 
-      // Smooth mouse gaze lerp with organic exponential easing
-      const targetGaze = mouseTargetRef.current;
+      // Gaze target: combine mouse cursor or smooth reciprocal tracking when webcam detects user
+      let targetGaze = mouseTargetRef.current;
+      if (pGazeMode === 'webcam' && pWebcam && pWebcam.isFaceDetected) {
+        const recX = Math.max(-0.75, Math.min(0.75, -pWebcam.yawDeg / 26));
+        const recY = Math.max(-0.6, Math.min(0.6, pWebcam.pitchDeg / 22));
+        targetGaze = { x: recX, y: recY };
+      }
+
       const currentGaze = smoothedGazeRef.current;
       currentGaze.x += (targetGaze.x - currentGaze.x) * 0.14;
       currentGaze.y += (targetGaze.y - currentGaze.y) * 0.14;
 
       // Audio Viseme Frame
       const currentViseme = globalVisemeEngine.updateFrame();
-      setVisemeState({ ...currentViseme });
 
-      // 1. Solve Psychological Acting & Biomechanical Kinematics
-      globalTherapistKinematics.gazeMode = gazeMode;
-      const effectiveMotion = isReducedMotion ? motionIntensity * 0.30 : motionIntensity;
+      // 1. Solve Psychological Acting & Biomechanical Kinematics (including continuous Emotion posture & brows)
+      globalTherapistKinematics.gazeMode = pGazeMode;
+      const effectiveMotion = pReducedMotion ? pMotionIntensity * 0.30 : pMotionIntensity;
       const therapistPose = globalTherapistKinematics.update(
         currentGaze,
         effectiveMotion,
-        isSpeaking,
-        now
+        pIsSpeaking,
+        now,
+        pEmotion
       );
 
-      // Override with webcam if detected
-      if (webcamMetrics && webcamMetrics.isFaceDetected) {
-        therapistPose.yaw = webcamMetrics.yawDeg;
-        therapistPose.pitch = webcamMetrics.pitchDeg;
-        therapistPose.roll = webcamMetrics.rollDeg;
+      // Sync optional studio telemetry HUD only at 4 Hz (never 60 Hz React re-renders)
+      if (!pHideOverlays && now - lastUiSyncRef.current >= 250) {
+        lastUiSyncRef.current = now;
+        setVisemeState({ ...currentViseme });
+        setHeadPose({
+          yaw: therapistPose.yaw,
+          pitch: therapistPose.pitch,
+          roll: therapistPose.roll,
+          neckTransX: therapistPose.cervicalTransX,
+          neckTransY: therapistPose.cervicalTransY,
+          jawDeformY: smoothMouthOpenRef.current * 3.8,
+          perspectiveSkew: Math.sin((therapistPose.yaw * Math.PI) / 180) * 0.10,
+          jhumkaLeftAngle: therapistPose.jhumkaLeftAngle,
+          jhumkaRightAngle: therapistPose.jhumkaRightAngle,
+          jhumkaSparkle: therapistPose.jhumkaSparkleIntensity,
+          hairSwayOffset: therapistPose.hairLagOffsetX,
+          eyeSaccadeX: therapistPose.eyeSaccadeX,
+          eyeSaccadeY: therapistPose.eyeSaccadeY
+        });
       }
 
-      setHeadPose({
-        yaw: therapistPose.yaw,
-        pitch: therapistPose.pitch,
-        roll: therapistPose.roll,
-        neckTransX: therapistPose.cervicalTransX,
-        neckTransY: therapistPose.cervicalTransY,
-        jawDeformY: 0,
-        perspectiveSkew: Math.sin((therapistPose.yaw * Math.PI) / 180) * 0.10,
-        jhumkaLeftAngle: therapistPose.jhumkaLeftAngle,
-        jhumkaRightAngle: therapistPose.jhumkaRightAngle,
-        jhumkaSparkle: therapistPose.jhumkaSparkleIntensity,
-        hairSwayOffset: therapistPose.hairLagOffsetX,
-        eyeSaccadeX: therapistPose.eyeSaccadeX,
-        eyeSaccadeY: therapistPose.eyeSaccadeY
-      });
-
-      // Progress Gesture Cross-Fade (Snappy Anime Curve on Twos)
+      // Progress Gesture Cross-Fade (Smooth Ease)
       const gTrans = gestureTransRef.current;
       if (gTrans.prog < 1.0) {
-        gTrans.prog = Math.min(1.0, gTrans.prog + 0.09);
+        gTrans.prog = Math.min(1.0, gTrans.prog + 0.085);
       }
 
-      // Progress Emotion Cross-Fade (Snappy Anime Curve on Twos)
+      // Progress Emotion Cross-Fade (Smooth Ease)
       const eTrans = emotionTransRef.current;
       if (eTrans.prog < 1.0) {
-        eTrans.prog = Math.min(1.0, eTrans.prog + 0.10);
+        eTrans.prog = Math.min(1.0, eTrans.prog + 0.09);
       }
 
       // Decay Ufotable Impact Flash Alpha
@@ -548,60 +618,53 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
         impactFlashAlphaRef.current = 0;
       }
 
-      // 3D Head Transform Variables
-      const headRotZ = therapistPose.roll;
-      const headRotY = therapistPose.yaw;
-      const headRotX = therapistPose.pitch;
-      const headTransX = therapistPose.cervicalTransX;
-      const headTransY = therapistPose.cervicalTransY;
-
-      // 2.5D Perspective Foreshortening
-      const headScaleX = 1.0 - Math.abs(headRotY) * 0.004;
-      const headScaleY = 1.0 + (headRotX / 14.0) * 0.014;
-      const perspectiveSkewX = Math.sin((headRotY * Math.PI) / 180) * 0.10;
-
-      // Eyeball Pupil Offset (Eye Gaze Tracking + Saccades)
-      const pupilX = therapistPose.pupilOffsetX;
-      const pupilY = therapistPose.pupilOffsetY;
-
-      // Viseme Mouth Aperture & Jaw Drop
-      let mouthOpen = currentViseme.mouthOpen;
+      // Viseme Mouth Aperture & Smoothed Lip-Sync Envelope
+      let targetMouthOpen = currentViseme.mouthOpen;
       let visemeCode = currentViseme.currentViseme;
-      const isSpeakingActive = isSpeaking || mouthOpen > 0.05;
+      const isSpeakingActive = pIsSpeaking || targetMouthOpen > 0.04;
 
-      // If Chetana is actively vocalizing (Web Speech API) and no FFT input is driving visemes,
-      // generate continuous, fluid anime speech lip movements!
-      if (isSpeaking && mouthOpen < 0.12) {
-        const speechSec = timeSec;
-        // Syllable oscillation (conversational tempo ~5-6 Hz)
-        const syllableOsc = Math.sin(speechSec * 16.5);
-        const speechTexture = Math.sin(speechSec * 8.2 + 0.6);
-        const speechEnvelope = Math.max(0, syllableOsc * 0.7 + speechTexture * 0.3);
+      if (pIsSpeaking && targetMouthOpen < 0.12) {
+        const syllableOsc = Math.sin(timeSec * 15.0);
+        const speechTexture = Math.sin(timeSec * 7.6 + 0.6);
+        const speechEnvelope = Math.max(0, syllableOsc * 0.68 + speechTexture * 0.32);
+        targetMouthOpen = speechEnvelope * 0.65;
 
-        mouthOpen = speechEnvelope * 0.65;
-
-        // Cycle through natural anime visemes (ah, ee, oh, half)
-        const visemeStep = Math.floor((speechSec * 7.5) % 4);
+        const visemeStep = Math.floor((timeSec * 6.8) % 4);
         if (visemeStep === 0) visemeCode = 'aa';
         else if (visemeStep === 1) visemeCode = 'ee';
         else if (visemeStep === 2) visemeCode = 'oh';
         else visemeCode = 'ih';
       }
 
-      const jawDropY = mouthOpen * 4.8;
+      // Smooth fast-attack / gentle-release mouth envelope (eliminates choppy lip snaps)
+      const attackOrRelease = targetMouthOpen > smoothMouthOpenRef.current ? 0.42 : 0.24;
+      smoothMouthOpenRef.current +=
+        (targetMouthOpen - smoothMouthOpenRef.current) * attackOrRelease;
+      const mouthOpen = smoothMouthOpenRef.current;
+      const jawDropY = mouthOpen * 3.8;
 
-      let activeMouthKey: 'half' | 'ah' | 'oh' | 'ee' | null = null;
-      if (isSpeakingActive) {
+      let targetMouthKey: 'closed' | 'half' | 'ah' | 'oh' | 'ee' = 'closed';
+      if (isSpeakingActive && mouthOpen > 0.04) {
         if (mouthOpen > 0.32) {
-          if (['oh', 'ou', 'rr'].includes(visemeCode)) activeMouthKey = 'oh';
-          else if (['ee', 'ih', 'ey'].includes(visemeCode)) activeMouthKey = 'ee';
-          else activeMouthKey = 'ah';
-        } else if (mouthOpen > 0.08) {
-          if (['ee', 'ih'].includes(visemeCode)) activeMouthKey = 'ee';
-          else activeMouthKey = 'half';
-        } else if (isSpeaking) {
-          activeMouthKey = 'half';
+          if (['oh', 'ou', 'rr'].includes(visemeCode)) targetMouthKey = 'oh';
+          else if (['ee', 'ih', 'ey'].includes(visemeCode)) targetMouthKey = 'ee';
+          else targetMouthKey = 'ah';
+        } else if (mouthOpen > 0.09) {
+          if (['ee', 'ih'].includes(visemeCode)) targetMouthKey = 'ee';
+          else targetMouthKey = 'half';
+        } else if (pIsSpeaking) {
+          targetMouthKey = 'half';
         }
+      }
+
+      const mTrans = mouthKeyTransRef.current;
+      if (mTrans.curr !== targetMouthKey) {
+        mTrans.prev = mTrans.curr;
+        mTrans.curr = targetMouthKey;
+        mTrans.prog = 0;
+      }
+      if (mTrans.prog < 1) {
+        mTrans.prog = Math.min(1, mTrans.prog + 0.36);
       }
 
       // Dynamic 3D Camera Parallax
@@ -618,8 +681,8 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
       ctx.fillStyle = '#080c14';
       ctx.fillRect(0, 0, 1200, 900);
 
-      // CINEMATIC CAMERA SYSTEM: Smooth transitions across Wide, Medium, Close-up, Desk
-      const targetCam = CAMERA_CONFIGS[cameraPreset] || CAMERA_CONFIGS.medium;
+      // CINEMATIC CAMERA SYSTEM
+      const targetCam = CAMERA_CONFIGS[pCamPreset] || CAMERA_CONFIGS.medium;
       const cam = cameraTransformRef.current;
       const targetScale = targetCam.scale * therapistPose.cinematicZoom;
       cam.scale += (targetScale - cam.scale) * 0.055;
@@ -631,29 +694,27 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
       ctx.translate(-600, -450 + cam.panY);
 
       // LAYER 0: Background Atmosphere (with 3D Parallax)
-      const currentBg = imgs.bgs[atmosphere] || imgs.bgs.therapist_office || imgs.bgs.wisteria || imgs.bgs.studio;
+      const currentBg = imgs.bgs[pAtmo] || imgs.bgs.therapist_office || imgs.bgs.wisteria || imgs.bgs.studio;
       if (currentBg && currentBg.complete) {
         ctx.drawImage(currentBg, -10 + parallaxBgX, -10 + parallaxBgY, 1220, 920);
       }
 
-      // LAYER 1: DEMON SLAYER BREATHING & EMOTION MOOD AURA
-      // (Radiates powerfully in Emotion Accent Color behind Chetana across ALL Gestures!)
+      // LAYER 1: VOLUMETRIC BREATHING & EMOTION MOOD AURA (Zero shadowBlur for 60 FPS)
       ctx.save();
       const breathPhase = Math.sin((timeSec * 2 * Math.PI) / 4.5);
       const auraBreathPulse = 1.0 + (breathPhase * 0.12);
 
-      // 1A. Massive Volumetric Atmospheric Aura Flare
       const auraGrad = ctx.createRadialGradient(600, 390, 90, 600, 390, 560 * auraBreathPulse);
-      auraGrad.addColorStop(0, emotionTheme.accent + '99'); // 60% saturation
-      auraGrad.addColorStop(0.35, emotionTheme.accent + '55'); // 33%
-      auraGrad.addColorStop(0.70, emotionTheme.accent + '1c'); // 11%
+      auraGrad.addColorStop(0, pEmoTheme.accent + '99');
+      auraGrad.addColorStop(0.35, pEmoTheme.accent + '55');
+      auraGrad.addColorStop(0.70, pEmoTheme.accent + '1c');
       auraGrad.addColorStop(1.0, 'transparent');
 
       ctx.globalCompositeOperation = 'screen';
       ctx.fillStyle = auraGrad;
       ctx.fillRect(0, 0, 1200, 900);
 
-      // 1B. Animated Elemental Rising Aura Flame Wisps
+      // Soft dual-ring rising aura wisps (zero CPU shadowBlur)
       const flames = auraFlamesRef.current;
       for (let i = 0; i < flames.length; i++) {
         const p = flames[i];
@@ -669,15 +730,18 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
         }
 
         const pLifeNorm = p.life / p.maxLife;
-        const pAlpha = p.alpha * Math.sin(pLifeNorm * Math.PI) * 1.2;
+        const pAlpha = p.alpha * Math.sin(pLifeNorm * Math.PI);
+        const r = p.size * (1.0 - pLifeNorm * 0.4);
 
-        ctx.fillStyle = emotionTheme.accent;
-        ctx.globalAlpha = Math.min(1.0, pAlpha);
-        ctx.shadowColor = emotionTheme.accent;
-        ctx.shadowBlur = 14;
-
+        ctx.fillStyle = pEmoTheme.accent;
+        ctx.globalAlpha = Math.min(1.0, pAlpha * 0.25);
         ctx.beginPath();
-        ctx.arc(p.x, p.y, p.size * (1.0 - pLifeNorm * 0.4), 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, r * 1.9, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = Math.min(1.0, pAlpha);
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -773,21 +837,20 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
           rigCtx.drawImage(imgs.blink, 0, 0, 1200, 900);
         }
 
-        // 4. Kyoto Animation Precision Speech Visemes & Natural Resting Lips (Decoupled Layer Architecture)
-        if (isSpeakingActive && activeMouthKey && imgs.mouths[activeMouthKey] && imgs.mouths[activeMouthKey].complete) {
-          rigCtx.globalAlpha = 1.0;
-          rigCtx.drawImage(imgs.mouths[activeMouthKey], 0, 0, 1200, 900);
-        } else if (imgs.mouths.closed && imgs.mouths.closed.complete) {
-          rigCtx.globalAlpha = 1.0;
-          rigCtx.drawImage(imgs.mouths.closed, 0, 0, 1200, 900);
+        // 4. Precision Speech Visemes with Smooth Cross-Fade (eliminates mouth snap)
+        const prevMouthImg = imgs.mouths[mTrans.prev];
+        const currMouthImg = imgs.mouths[mTrans.curr];
+        if (mTrans.prog < 1.0 && prevMouthImg && prevMouthImg.complete) {
+          rigCtx.globalAlpha = 1.0 - mTrans.prog;
+          rigCtx.drawImage(prevMouthImg, 0, 0, 1200, 900);
+        }
+        if (currMouthImg && currMouthImg.complete) {
+          rigCtx.globalAlpha = mTrans.prog < 1.0 ? mTrans.prog : 1.0;
+          rigCtx.drawImage(currMouthImg, 0, 0, 1200, 900);
         }
       }
 
       // 5. Compute Deformed Character via 2D Continuous Biomechanical Mesh Engine
-      // Includes:
-      // - Upgrade 1: Decoupled Floating Pupils & Gaze Saccades (Kyoto Animation Socket Glide)
-      // - Upgrade 2: Articulated Eyebrows (Micro-Empathy Arching & Curious Tilts)
-      // - Upgrade 3: Secondary Hair Physics (Spring-damper inertia on front/side locks)
       const meshKinematics: MeshKinematicsParams = {
         pivotX: 600,
         pivotY: 465,
@@ -801,7 +864,10 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
         pupilOffsetX: therapistPose.pupilOffsetX,
         pupilOffsetY: therapistPose.pupilOffsetY,
         browLeftY: therapistPose.browLeftY,
-        browRightY: therapistPose.browRightY
+        browRightY: therapistPose.browRightY,
+        browTiltLeft: therapistPose.browTiltLeft,
+        browTiltRight: therapistPose.browTiltRight,
+        jawDropY
       };
 
       const meshLayers: MeshRenderLayer[] = [
@@ -812,15 +878,17 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
       const characterToDraw = characterCanvas || rigCanvas;
 
       // =====================================================================
-      // LAYER 2: CHARACTER SILHOUETTE CORONA RIM BLOOM
+      // LAYER 2: FAST SILHOUETTE RIM HALO (Zero CPU shadowBlur!)
       // =====================================================================
       if (characterToDraw) {
         ctx.save();
         ctx.globalCompositeOperation = 'screen';
-        ctx.shadowColor = emotionTheme.accent;
-        ctx.shadowBlur = 36;
-        ctx.globalAlpha = 0.30;
-        ctx.drawImage(characterToDraw, 0, 0, 1200, 900);
+        const rimGrad = ctx.createRadialGradient(600, 410, 110, 600, 420, 340);
+        rimGrad.addColorStop(0, pEmoTheme.accent + '44');
+        rimGrad.addColorStop(0.6, pEmoTheme.accent + '18');
+        rimGrad.addColorStop(1, 'transparent');
+        ctx.fillStyle = rimGrad;
+        ctx.fillRect(250, 80, 700, 720);
         ctx.restore();
       }
 
@@ -840,8 +908,8 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
             ? meshRenderer.transformPoint(705, 395, meshKinematics)
             : { x: 705 + therapistPose.cervicalTransX, y: 395 + therapistPose.cervicalTransY };
 
-          drawJewelrySparkle(ctx, earL.x, earL.y, therapistPose.jhumkaSparkleIntensity, emotionTheme.accent);
-          drawJewelrySparkle(ctx, earR.x, earR.y, therapistPose.jhumkaSparkleIntensity * 0.9, emotionTheme.accent);
+          drawJewelrySparkle(ctx, earL.x, earL.y, therapistPose.jhumkaSparkleIntensity, pEmoTheme.accent);
+          drawJewelrySparkle(ctx, earR.x, earR.y, therapistPose.jhumkaSparkleIntensity * 0.9, pEmoTheme.accent);
 
           if (gTrans.target === 'namaste') {
             const handPos = (meshRenderer && !meshRenderer.isContextLost)
@@ -867,7 +935,7 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
       // LAYER 5: FOREGROUND GROUNDED EXECUTIVE DESK & CLINICAL NOTEPAD
       if (imgs.desk && imgs.desk.complete) {
         ctx.save();
-        if (enableDof && targetCam.dofBlur > 0) {
+        if (pEnableDof && targetCam.dofBlur > 0) {
           ctx.filter = `blur(${targetCam.dofBlur}px)`;
         }
         ctx.globalAlpha = 1.0;
@@ -882,13 +950,11 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
       particleEngineRef.current.update(timeSec);
       particleEngineRef.current.render(ctx);
 
-
-
       // LAYER 8: UFOTABLE 1-FRAME ANIME IMPACT BLOOM FLASH
       if (impactFlashAlphaRef.current > 0.02) {
         ctx.save();
         ctx.globalCompositeOperation = 'screen';
-        ctx.fillStyle = emotionTheme.accent;
+        ctx.fillStyle = pEmoTheme.accent;
         ctx.globalAlpha = impactFlashAlphaRef.current;
         ctx.fillRect(0, 0, 1200, 900);
         ctx.restore();
@@ -901,7 +967,7 @@ export const ChetanaMasterAnimeStage: React.FC<Props> = ({
 
     animId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(animId);
-  }, [motionIntensity, webcamMetrics, isSpeaking, atmosphere, atmoConfig, emotionTheme, cameraPreset, gazeMode, enableDof]);
+  }, []);
 
   // Helper: Draw 4-point anime specular sparkle star
   const drawJewelrySparkle = (

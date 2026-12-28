@@ -51,6 +51,10 @@ export class AudioContextManager {
     return { analyser: this.analyser!, ctx };
   }
 
+  public getMicStream(): MediaStream | null {
+    return this.micStream;
+  }
+
   public stopMicrophone(): void {
     if (this.micStream) {
       this.micStream.getTracks().forEach((track) => track.stop());

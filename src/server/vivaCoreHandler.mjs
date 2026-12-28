@@ -272,3 +272,107 @@ Return ONLY valid JSON array of 4 objects with keys: "title", "summary", "codeSn
 
   return { nodes: parsedNodes };
 }
+
+export function buildDeterministicMcqs(rawText = '', count = 5, title = 'Course Topic') {
+  const sentences = String(rawText)
+    .split(/[\n.!?]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 24);
+
+  const items = [];
+  const limit = Math.max(1, Math.min(15, Number(count) || 5));
+
+  for (let i = 0; i < limit; i++) {
+    const src = sentences[i % Math.max(1, sentences.length)] || `${title} relies on modular verification and edge-case handling`;
+    const words = src.split(/\s+/).filter((w) => w.length > 4);
+    const keyConcept = words[Math.min(words.length - 1, 2)]?.replace(/[^a-zA-Z0-9_-]/g, '') || `Component ${i + 1}`;
+    const diffs = ['easy', 'medium', 'hard'];
+    items.push({
+      id: `gen-q-${i + 1}`,
+      prompt: `Regarding "${title}", which statement accurately reflects ${keyConcept} behavior?`,
+      options: [
+        src.length > 120 ? `${src.slice(0, 117)}...` : src,
+        `It bypasses all validation checks to maximize throughput under ${keyConcept}`,
+        `It disables error logging and retries indefinitely without backoff`,
+        `It stores unencrypted credentials inside client-side static markup`
+      ],
+      correctIndex: 0,
+      topic: keyConcept,
+      difficulty: diffs[i % diffs.length],
+      explanation: `Derived from submitted material: ${src.slice(0, 100)}`
+    });
+  }
+  return items;
+}
+
+export async function processGenerateMcqs(body, options = {}) {
+  const { title = 'Assessment Topic', rawText = '', count = 5 } = body || {};
+  const targetCount = Math.max(1, Math.min(20, Number(count) || 5));
+
+  const sysPrompt = `You are an engineering professor creating rigorous multiple-choice exam questions.
+Generate ${targetCount} distinct technical MCQs grounded strictly in the provided material, spanning easy, medium, and hard difficulty.
+Return ONLY a valid JSON array (no markdown fences) of objects with keys:
+"prompt" (string), "options" (array of 4 strings), "correctIndex" (integer 0-3), "topic" (short string), "difficulty" ("easy"|"medium"|"hard"), "explanation" (1 sentence).`;
+
+  const llmFn = options.callGeminiFn || callGeminiText;
+  const geminiOut = await llmFn(
+    sysPrompt,
+    `Topic: ${title}\n\nSource Material:\n${String(rawText).slice(0, 7000)}`
+  );
+
+  if (geminiOut) {
+    try {
+      const cleaned = geminiOut.replace(/```json|```/gi, '').trim();
+      const arr = JSON.parse(cleaned);
+      if (Array.isArray(arr) && arr.length > 0) {
+        const questions = arr.slice(0, targetCount).map((q, idx) => ({
+          id: `ai-q-${Date.now()}-${idx + 1}`,
+          prompt: String(q.prompt || `Question ${idx + 1}`),
+          options:
+            Array.isArray(q.options) && q.options.length >= 2
+              ? q.options.slice(0, 4).map((o) => String(o))
+              : ['Option A', 'Option B', 'Option C', 'Option D'],
+          correctIndex: Math.max(0, Math.min(3, Number(q.correctIndex) || 0)),
+          topic: String(q.topic || title),
+          difficulty: ['easy', 'medium', 'hard'].includes(String(q.difficulty || '').toLowerCase())
+            ? String(q.difficulty).toLowerCase()
+            : idx % 3 === 0
+            ? 'easy'
+            : idx % 3 === 1
+            ? 'medium'
+            : 'hard',
+          explanation: String(q.explanation || '')
+        }));
+        return { questions, source: 'gemini' };
+      }
+    } catch {
+      // Fall through to deterministic extraction
+    }
+  }
+
+  return {
+    questions: buildDeterministicMcqs(rawText, targetCount, title),
+    source: 'deterministic'
+  };
+}
+
+export async function extractDocumentText(fileName = '', base64Data = '') {
+  const cleanB64 = String(base64Data).includes(',') ? String(base64Data).split(',')[1] : String(base64Data);
+  const buffer = Buffer.from(cleanB64, 'base64');
+  const lower = String(fileName || '').toLowerCase();
+
+  if (lower.endsWith('.pdf')) {
+    const { extractText } = await import('unpdf');
+    const res = await extractText(new Uint8Array(buffer), { mergePages: true });
+    return { text: String(res?.text || '').trim(), pages: res?.totalPages || 1 };
+  }
+
+  if (lower.endsWith('.docx')) {
+    const mammoth = await import('mammoth');
+    const fn = mammoth.extractRawText || mammoth.default?.extractRawText;
+    const res = await fn({ buffer });
+    return { text: String(res?.value || '').trim() };
+  }
+
+  return { text: buffer.toString('utf-8').trim() };
+}

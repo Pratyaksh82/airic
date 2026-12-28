@@ -1,14 +1,18 @@
 import React from 'react';
-import { ShieldCheck, Eye, Mic, Lock, ArrowRight } from 'lucide-react';
+import { ShieldCheck, Eye, Mic, Lock, ArrowRight, ClipboardCheck, LayoutDashboard } from 'lucide-react';
 
 interface ConsentModalProps {
   onAccept: (candidateName: string) => void;
   onStartDemoOnly: (candidateName: string) => void;
+  onJoinExam?: () => void;
+  onOpenConductor?: () => void;
 }
 
 export const ConsentModal: React.FC<ConsentModalProps> = ({
   onAccept,
-  onStartDemoOnly
+  onStartDemoOnly,
+  onJoinExam,
+  onOpenConductor
 }) => {
   const [name, setName] = React.useState('Candidate 01');
 
@@ -28,7 +32,9 @@ export const ConsentModal: React.FC<ConsentModalProps> = ({
 
         <div className="consent-grid">
           <div className="consent-item">
-            <Eye size={18} className="icon-cyan" />
+            <div className="consent-icon-wrap cyan">
+              <Eye size={17} className="icon-cyan" />
+            </div>
             <div>
               <strong>100% On-Device Ocular Kinematics</strong>
               <p>
@@ -37,7 +43,9 @@ export const ConsentModal: React.FC<ConsentModalProps> = ({
             </div>
           </div>
           <div className="consent-item">
-            <Mic size={18} className="icon-emerald" />
+            <div className="consent-icon-wrap emerald">
+              <Mic size={17} className="icon-emerald" />
+            </div>
             <div>
               <strong>Fair Dual-Axis Assessment</strong>
               <p>
@@ -46,7 +54,9 @@ export const ConsentModal: React.FC<ConsentModalProps> = ({
             </div>
           </div>
           <div className="consent-item">
-            <Lock size={18} className="icon-amber" />
+            <div className="consent-icon-wrap amber">
+              <Lock size={17} className="icon-amber" />
+            </div>
             <div>
               <strong>Patent-Pending Closed Loop</strong>
               <p>
@@ -84,6 +94,23 @@ export const ConsentModal: React.FC<ConsentModalProps> = ({
             <ArrowRight size={16} />
           </button>
         </div>
+
+        {(onJoinExam || onOpenConductor) && (
+          <div className="consent-portal-links">
+            {onJoinExam && (
+              <button type="button" className="portal-link-pill" onClick={onJoinExam}>
+                <ClipboardCheck size={14} />
+                <span>Join Proctored MCQ / Hybrid Exam</span>
+              </button>
+            )}
+            {onOpenConductor && (
+              <button type="button" className="portal-link-pill" onClick={onOpenConductor}>
+                <LayoutDashboard size={14} />
+                <span>Open Conductor Live Monitor</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

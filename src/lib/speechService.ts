@@ -138,7 +138,7 @@ export class SpeechService {
       } else {
         idx = 0;
       }
-    }, 85);
+    }, 58);
   }
 
   public stopSpeaking(): void {

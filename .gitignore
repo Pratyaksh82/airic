@@ -15,4 +15,5 @@ __pycache__/
 *.log
 .DS_Store
 scratch/
+data/
 verify_*.cjs

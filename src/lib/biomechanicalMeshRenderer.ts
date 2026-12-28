@@ -34,6 +34,9 @@ export interface MeshKinematicsParams {
   pupilOffsetY?: number; // Kyoto Animation eye socket iris glide Y (pixels)
   browLeftY?: number;    // Left eyebrow micro-expression articulation Y (pixels)
   browRightY?: number;   // Right eyebrow micro-expression articulation Y (pixels)
+  browTiltLeft?: number; // Left eyebrow inner-outer tilt (degrees)
+  browTiltRight?: number;// Right eyebrow inner-outer tilt (degrees)
+  jawDropY?: number;     // Subtle chin/lower-jaw speech drop (pixels)
 }
 
 export interface MeshRenderLayer {
@@ -58,6 +61,9 @@ export class BiomechanicalAnimeMeshRenderer {
   private uHairLagXLoc: WebGLUniformLocation | null = null;
   private uBrowLeftLoc: WebGLUniformLocation | null = null;
   private uBrowRightLoc: WebGLUniformLocation | null = null;
+  private uBrowTiltLeftLoc: WebGLUniformLocation | null = null;
+  private uBrowTiltRightLoc: WebGLUniformLocation | null = null;
+  private uJawDropLoc: WebGLUniformLocation | null = null;
   private uPupilOffsetLoc: WebGLUniformLocation | null = null;
   private uResLoc: WebGLUniformLocation | null = null;
   private uAlphaLoc: WebGLUniformLocation | null = null;
@@ -138,6 +144,9 @@ export class BiomechanicalAnimeMeshRenderer {
       uniform float uHairLagX;
       uniform float uBrowLeftY;
       uniform float uBrowRightY;
+      uniform float uBrowTiltLeft;
+      uniform float uBrowTiltRight;
+      uniform float uJawDropY;
       uniform vec2 uResolution;
       
       void main() {
@@ -190,20 +199,28 @@ export class BiomechanicalAnimeMeshRenderer {
         rotP.x += uHairLagX * hairWeight;
 
         // -------------------------------------------------------------
-        // Articulated Eyebrows (Micro-Empathy Arching & Curious Tilts)
-        // Displaces hair & brow vertices with C2 smooth cosine bell
+        // Articulated Eyebrows (Arch + Inner/Outer Expression Tilt)
         // Left Brow center: (542, 316), Right Brow center: (658, 316)
         // -------------------------------------------------------------
-        float dBrowL = length((pos - vec2(542.0, 316.0)) / vec2(46.0, 24.0));
+        float dBrowL = length((pos - vec2(542.0, 316.0)) / vec2(48.0, 26.0));
         if (dBrowL < 1.0) {
           float browWeightL = cos(dBrowL * 1.5707963);
-          rotP.y += uBrowLeftY * (browWeightL * browWeightL) * wHead;
+          float innerBiasL = clamp((pos.x - 542.0) / 42.0, -1.0, 1.0);
+          rotP.y += (uBrowLeftY - innerBiasL * uBrowTiltLeft * 0.75) * (browWeightL * browWeightL) * wHead;
         }
         
-        float dBrowR = length((pos - vec2(658.0, 316.0)) / vec2(46.0, 24.0));
+        float dBrowR = length((pos - vec2(658.0, 316.0)) / vec2(48.0, 26.0));
         if (dBrowR < 1.0) {
           float browWeightR = cos(dBrowR * 1.5707963);
-          rotP.y += uBrowRightY * (browWeightR * browWeightR) * wHead;
+          float innerBiasR = clamp((658.0 - pos.x) / 42.0, -1.0, 1.0);
+          rotP.y += (uBrowRightY + innerBiasR * uBrowTiltRight * 0.75) * (browWeightR * browWeightR) * wHead;
+        }
+
+        // Subtle Lower-Jaw / Chin Articulation During Speech
+        float dJaw = length((pos - vec2(600.0, 428.0)) / vec2(54.0, 32.0));
+        if (dJaw < 1.0 && pos.y > 410.0) {
+          float jawWeight = cos(dJaw * 1.5707963);
+          rotP.y += uJawDropY * (jawWeight * jawWeight) * wHead;
         }
 
         // Apply translations
@@ -231,18 +248,20 @@ export class BiomechanicalAnimeMeshRenderer {
         vec2 uv = vTexCoord;
         vec2 px = vTexCoord * vec2(1200.0, 900.0);
         
-        // Eye socket bounds:
-        // Left eye: center (547, 353), rad (23, 21)
-        // Right eye: center (654, 353), rad (23, 21)
-        float dl = length((px - vec2(547.0, 353.0)) / vec2(23.0, 21.0));
-        float dr = length((px - vec2(654.0, 353.0)) / vec2(23.0, 21.0));
+        // Eye socket bounds (tighter vertical guard to keep upper lash line sharp):
+        // Left eye: center (547, 353), rad (21, 17)
+        // Right eye: center (654, 353), rad (21, 17)
+        float dl = length((px - vec2(547.0, 354.0)) / vec2(21.0, 17.0));
+        float dr = length((px - vec2(654.0, 354.0)) / vec2(21.0, 17.0));
         float d = min(dl, dr);
         
         if (d < 1.0 && length(uPupilOffset) > 0.05) {
           float w = cos(d * 1.5707963);
-          w = w * w; // smooth quadratic falloff towards socket edge
-          // Specular Corneal Parallax: anterior chamber refraction (Item 1.4)
-          vec2 shift = (uPupilOffset / vec2(1200.0, 900.0)) * w;
+          w = w * w;
+          // Dampen vertical shift near upper eyelid to avoid stretching lash line
+          float upperGuard = smoothstep(338.0, 354.0, px.y);
+          vec2 guardedOffset = vec2(uPupilOffset.x, uPupilOffset.y * (0.45 + 0.55 * upperGuard));
+          vec2 shift = (guardedOffset / vec2(1200.0, 900.0)) * w;
           uv -= shift;
         }
         
@@ -341,6 +360,9 @@ export class BiomechanicalAnimeMeshRenderer {
     this.uHairLagXLoc = gl.getUniformLocation(prog, 'uHairLagX');
     this.uBrowLeftLoc = gl.getUniformLocation(prog, 'uBrowLeftY');
     this.uBrowRightLoc = gl.getUniformLocation(prog, 'uBrowRightY');
+    this.uBrowTiltLeftLoc = gl.getUniformLocation(prog, 'uBrowTiltLeft');
+    this.uBrowTiltRightLoc = gl.getUniformLocation(prog, 'uBrowTiltRight');
+    this.uJawDropLoc = gl.getUniformLocation(prog, 'uJawDropY');
     this.uPupilOffsetLoc = gl.getUniformLocation(prog, 'uPupilOffset');
     this.uResLoc = gl.getUniformLocation(prog, 'uResolution');
     this.uAlphaLoc = gl.getUniformLocation(prog, 'uAlpha');
@@ -429,6 +451,9 @@ export class BiomechanicalAnimeMeshRenderer {
     gl.uniform1f(this.uHairLagXLoc, kinematics.hairLagX ?? 0.0);
     gl.uniform1f(this.uBrowLeftLoc, kinematics.browLeftY ?? 0.0);
     gl.uniform1f(this.uBrowRightLoc, kinematics.browRightY ?? 0.0);
+    gl.uniform1f(this.uBrowTiltLeftLoc, kinematics.browTiltLeft ?? 0.0);
+    gl.uniform1f(this.uBrowTiltRightLoc, kinematics.browTiltRight ?? 0.0);
+    gl.uniform1f(this.uJawDropLoc, kinematics.jawDropY ?? 0.0);
     gl.uniform2f(
       this.uPupilOffsetLoc,
       kinematics.pupilOffsetX ?? 0.0,
@@ -467,7 +492,7 @@ export class BiomechanicalAnimeMeshRenderer {
     const pivotX = k.pivotX ?? 600.0;
     const pivotY = k.pivotY ?? 580.0;
 
-    const t = Math.max(0, Math.min(1, (640.0 - origY) / (640.0 - 450.0)));
+    const t = Math.max(0, Math.min(1, (560.0 - origY) / (560.0 - 450.0)));
     const w = t * t * (3.0 - 2.0 * t);
 
     const curRoll = (k.rollDeg * Math.PI / 180.0) * w;

@@ -33,3 +33,13 @@ export function processTts(
   body: Record<string, any>,
   options?: { cwd?: string }
 ): Promise<{ audioUrl: string }>;
+
+export function processGenerateMcqs(
+  body: Record<string, any>,
+  options?: { callGeminiFn?: (sys: string, usr: string) => Promise<string | null> }
+): Promise<{ questions: any[]; source: 'gemini' | 'deterministic' }>;
+
+export function extractDocumentText(
+  fileName?: string,
+  base64Data?: string
+): Promise<{ text: string; pages?: number }>;

@@ -25,6 +25,7 @@
 // ============================================================================
 
 import { Vec2, TwoBoneIKSolver, SemiImplicitSpringDamper, VerletHairChain, AnimeEasing } from './animeKinematicsSystem';
+import { AvatarEmotion } from './avatarTypes';
 
 export type TherapistGazeMode =
   | 'client'     // Direct warm eye contact with client / cursor
@@ -122,8 +123,17 @@ export class TherapistKinematicsEngine {
   private currentGaze: Vec2 = { x: 0, y: 0 };
   private targetGaze: Vec2 = { x: 0, y: 0 };
   private saccadeOffset: Vec2 = { x: 0, y: 0 };
+  private saccadeTarget: Vec2 = { x: 0, y: 0 };
   private nextSaccadeTime: number = 0.8;
   private saccadeTimer: number = 0;
+
+  // Smoothed continuous emotion expression state
+  private smoothBrowL = 0;
+  private smoothBrowR = 0;
+  private smoothTiltL = 0;
+  private smoothTiltR = 0;
+  private smoothEmoPitch = 0;
+  private smoothEmoRoll = 0;
 
   // Notes glance timer (attentive glance down at notes every 7-12 seconds)
   public enableAutonomousNotesGlance: boolean = true;
@@ -219,7 +229,8 @@ export class TherapistKinematicsEngine {
     mouseClientTarget: Vec2,
     motionIntensity: number = 1.0,
     isSpeaking: boolean = false,
-    nowMs: number = performance.now()
+    nowMs: number = performance.now(),
+    emotion: AvatarEmotion = 'neutral'
   ): TherapistPoseFrame {
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastTimestamp) * 0.001));
     this.lastTimestamp = nowMs;
@@ -330,18 +341,21 @@ export class TherapistKinematicsEngine {
     this.currentGaze.x += (effectiveTargetX - this.currentGaze.x) * followFactor;
     this.currentGaze.y += (effectiveTargetY - this.currentGaze.y) * followFactor;
 
-    // Micro-saccades every 0.3 - 1.2s (±1.2 px organic tremor)
+    // Micro-saccades every 0.45 - 1.3s, smoothly interpolated (no abrupt eye teleports)
     this.saccadeTimer += dt;
     if (this.saccadeTimer >= this.nextSaccadeTime) {
       this.saccadeTimer = 0;
-      this.nextSaccadeTime = 0.35 + Math.random() * 0.85;
-      this.saccadeOffset.x = (Math.random() - 0.5) * 2.2 * motionIntensity;
-      this.saccadeOffset.y = (Math.random() - 0.5) * 1.6 * motionIntensity;
+      this.nextSaccadeTime = 0.45 + Math.random() * 0.95;
+      this.saccadeTarget.x = (Math.random() - 0.5) * 2.6 * motionIntensity;
+      this.saccadeTarget.y = (Math.random() - 0.5) * 1.8 * motionIntensity;
     }
+    const saccadeFollow = 1.0 - Math.exp(-dt / 0.055);
+    this.saccadeOffset.x += (this.saccadeTarget.x - this.saccadeOffset.x) * saccadeFollow;
+    this.saccadeOffset.y += (this.saccadeTarget.y - this.saccadeOffset.y) * saccadeFollow;
 
-    // Anatomical socket limits: keep pupils comfortably inside sclera with expressive gaze range
-    const pupilOffsetX = Math.max(-9.5, Math.min(9.5, (this.currentGaze.x * 10.5 + this.saccadeOffset.x) * motionIntensity));
-    const pupilOffsetY = Math.max(-6.5, Math.min(8.5, (this.currentGaze.y * 9.5 + this.saccadeOffset.y) * motionIntensity));
+    // Anatomical socket limits: smooth, expressive iris glide inside sclera
+    const pupilOffsetX = Math.max(-10.5, Math.min(10.5, (this.currentGaze.x * 11.0 + this.saccadeOffset.x) * motionIntensity));
+    const pupilOffsetY = Math.max(-7.0, Math.min(8.5, (this.currentGaze.y * 9.5 + this.saccadeOffset.y) * motionIntensity));
 
     // -------------------------------------------------------------------------
     // 4. SUBTLE SIMPLEX HEAD SWAY & ATTENTIVE TILT
@@ -461,9 +475,81 @@ export class TherapistKinematicsEngine {
       }
     }
 
+    // -------------------------------------------------------------------------
+    // 4B. CONTINUOUS EMOTION POSTURE & EYEBROW BASELINES
+    // -------------------------------------------------------------------------
+    let targetEmoBrowL = 0;
+    let targetEmoBrowR = 0;
+    let targetEmoTiltL = 0;
+    let targetEmoTiltR = 0;
+    let targetEmoPitch = 0;
+    let targetEmoRoll = 0;
+
+    switch (emotion) {
+      case 'happy':
+        targetEmoBrowL = -2.2;
+        targetEmoBrowR = -2.2;
+        targetEmoTiltL = -0.8;
+        targetEmoTiltR = 0.8;
+        targetEmoPitch = -1.4;
+        targetEmoRoll = 1.6;
+        break;
+      case 'empathy':
+        targetEmoBrowL = -1.8;
+        targetEmoBrowR = -1.8;
+        targetEmoTiltL = 2.6;
+        targetEmoTiltR = -2.6;
+        targetEmoPitch = 1.8;
+        targetEmoRoll = 3.2;
+        break;
+      case 'calm':
+        targetEmoBrowL = 0.4;
+        targetEmoBrowR = 0.4;
+        targetEmoPitch = 0.6;
+        break;
+      case 'tense':
+        targetEmoBrowL = 2.0;
+        targetEmoBrowR = 2.0;
+        targetEmoTiltL = -2.8;
+        targetEmoTiltR = 2.8;
+        targetEmoPitch = -2.2;
+        targetEmoRoll = -1.4;
+        break;
+      case 'surprised':
+        targetEmoBrowL = -4.2;
+        targetEmoBrowR = -4.2;
+        targetEmoTiltL = -1.2;
+        targetEmoTiltR = 1.2;
+        targetEmoPitch = -2.8;
+        break;
+      case 'sad':
+        targetEmoBrowL = -1.0;
+        targetEmoBrowR = -1.0;
+        targetEmoTiltL = 3.0;
+        targetEmoTiltR = -3.0;
+        targetEmoPitch = 2.8;
+        targetEmoRoll = -2.0;
+        break;
+      case 'speaking':
+        targetEmoBrowL = -0.9;
+        targetEmoBrowR = -0.9;
+        targetEmoPitch = -0.6;
+        break;
+      default:
+        break;
+    }
+
+    const emoFollow = 1.0 - Math.exp(-dt / 0.18);
+    this.smoothBrowL += (targetEmoBrowL - this.smoothBrowL) * emoFollow;
+    this.smoothBrowR += (targetEmoBrowR - this.smoothBrowR) * emoFollow;
+    this.smoothTiltL += (targetEmoTiltL - this.smoothTiltL) * emoFollow;
+    this.smoothTiltR += (targetEmoTiltR - this.smoothTiltR) * emoFollow;
+    this.smoothEmoPitch += (targetEmoPitch - this.smoothEmoPitch) * emoFollow;
+    this.smoothEmoRoll += (targetEmoRoll - this.smoothEmoRoll) * emoFollow;
+
     const finalYaw = baseHeadSwayYaw + gazeYaw + gestureYaw;
-    const finalPitch = baseHeadSwayPitch + gazePitch + nodPitch + gesturePitch;
-    const finalRoll = baseHeadSwayRoll + gazeRoll + nodRoll + gestureRoll;
+    const finalPitch = baseHeadSwayPitch + gazePitch + nodPitch + gesturePitch + this.smoothEmoPitch;
+    const finalRoll = baseHeadSwayRoll + gazeRoll + nodRoll + gestureRoll + this.smoothEmoRoll;
 
     // -------------------------------------------------------------------------
     // 6. CERVICAL SPINE MECHANICS & 3D HEAD TRANSLATION
@@ -506,41 +592,39 @@ export class TherapistKinematicsEngine {
     const hairLagOffsetX = Math.max(-12, Math.min(12, this.hairSpring.update(0, dt, externalHairInertia)));
 
     // -------------------------------------------------------------------------
-    // 7B. ARTICULATED EYEBROWS (Kyoto Animation Micro-Acting, Item 1.3)
+    // 7B. ARTICULATED EYEBROWS (Continuous Emotion + Gesture Micro-Acting)
     // -------------------------------------------------------------------------
-    let browLeftY = 0;
-    let browRightY = 0;
-    let browTiltLeft = 0;
-    let browTiltRight = 0;
+    let browLeftY = this.smoothBrowL;
+    let browRightY = this.smoothBrowR;
+    let browTiltLeft = this.smoothTiltL;
+    let browTiltRight = this.smoothTiltR;
 
     if (this.activeGesture) {
       const elapsed = nowMs - this.activeGesture.startTime;
       const p = Math.min(1.0, elapsed / this.activeGesture.duration);
       const envelope = Math.sin(p * Math.PI);
       if (this.activeGesture.type === 'curious_tilt') {
-        // Inquisitive asymmetric brow lift: left brow arches +2.5px, right brow rests poised
-        browLeftY = -2.5 * envelope;
-        browRightY = 0.4 * envelope;
-        browTiltLeft = -2.0 * envelope;
-        browTiltRight = 0.5 * envelope;
+        browLeftY += -2.8 * envelope;
+        browRightY += 0.5 * envelope;
+        browTiltLeft += -2.4 * envelope;
+        browTiltRight += 0.8 * envelope;
       } else if (this.activeGesture.type === 'deep_empathy_nod') {
-        // Warm inner brow empathy arch: medial corners elevate +1.8px inward
-        browLeftY = -1.8 * envelope;
-        browRightY = -1.8 * envelope;
-        browTiltLeft = 1.8 * envelope;
-        browTiltRight = -1.8 * envelope;
+        browLeftY += -1.8 * envelope;
+        browRightY += -1.8 * envelope;
+        browTiltLeft += 2.2 * envelope;
+        browTiltRight += -2.2 * envelope;
       } else if (this.activeGesture.type === 'agree_nod') {
-        // Attentive brow perk
-        browLeftY = -1.2 * envelope;
-        browRightY = -1.2 * envelope;
+        browLeftY += -1.4 * envelope;
+        browRightY += -1.4 * envelope;
       } else if (this.activeGesture.type === 'alert_perk') {
-        browLeftY = -3.0 * envelope;
-        browRightY = -3.0 * envelope;
+        browLeftY += -3.2 * envelope;
+        browRightY += -3.2 * envelope;
       }
     }
 
-    // Subtle breathing micro-variation on brows
-    const browBreath = Math.sin(this.timeSec * 0.7) * 0.35 * motionIntensity;
+    // Subtle speaking & breathing micro-variation on brows
+    const speakBrowBoost = isSpeaking ? Math.sin(this.timeSec * 4.2) * 0.7 : 0;
+    const browBreath = Math.sin(this.timeSec * 0.7) * 0.35 * motionIntensity + speakBrowBoost;
     browLeftY += browBreath;
     browRightY += browBreath;
 
